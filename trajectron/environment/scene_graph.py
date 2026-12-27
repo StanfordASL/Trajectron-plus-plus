@@ -188,19 +188,17 @@ class TemporalSceneGraph(object):
 
     @staticmethod
     def calculate_edge_scaling(adj_cube, edge_addition_filter, edge_removal_filter):
-        shifted_right = np.pad(adj_cube, ((len(edge_addition_filter) - 1, 0), (0, 0), (0, 0)), 'constant', constant_values=0)
-
+        # Use binary presence because adjacency entries encode destination type IDs.
+        present = (adj_cube > 0).astype(adj_cube.dtype)
+        timesteps = len(adj_cube)
         new_edges = np.minimum(
-            ss.convolve(shifted_right, np.reshape(edge_addition_filter, (-1, 1, 1)), 'full'), 1.
-        )[(len(edge_addition_filter) - 1):-(len(edge_addition_filter) - 1)]
-
+            ss.convolve(present, np.reshape(edge_addition_filter, (-1, 1, 1)), 'full')[:timesteps], 1.
+        )
         new_edges[adj_cube == 0] = 0
 
-        result = np.minimum(
-            ss.convolve(new_edges, np.reshape(edge_removal_filter, (-1, 1, 1)), 'full'), 1.
-        )[:-(len(edge_removal_filter) - 1)]
-
-        return result
+        return np.minimum(
+            ss.convolve(new_edges, np.reshape(edge_removal_filter, (-1, 1, 1)), 'full')[:timesteps], 1.
+        )
 
     def to_scene_graph(self, t, t_hist=0, t_fut=0):
         """
@@ -258,16 +256,15 @@ class SceneGraph(object):
         :return: List of all neighbors.
         """
         node_index = self.get_index(node)
-        connection_mask = self.get_connection_mask(node_index)
-        mask = ((self.node_type_mat[node_index] == node_type.value) * connection_mask)
-        return self.nodes[mask]
+        return self.nodes[self.get_connection_mask(node_index, node_type)]
 
-    def get_edge_scaling(self, node=None):
+    def get_edge_scaling(self, node=None, node_type=None):
+        """Return scales in neighbor order, optionally restricted to a destination type."""
         if node is None:
             return self.edge_scaling
         else:
             node_index = self.get_index(node)
-            connection_mask = self.get_connection_mask(node_index)
+            connection_mask = self.get_connection_mask(node_index, node_type)
             return self.edge_scaling[node_index, connection_mask]
 
     def get_edge_weight(self, node=None):
@@ -278,11 +275,14 @@ class SceneGraph(object):
             connection_mask = self.get_connection_mask(node_index)
             return self.weight_mat[node_index, connection_mask]
 
-    def get_connection_mask(self, node_index):
-        if self.edge_scaling is None: # We do not use edge scaling
-            return self.adj_mat[node_index] > 0.
+    def get_connection_mask(self, node_index, node_type=None):
+        if self.edge_scaling is None:
+            mask = self.adj_mat[node_index] > 0.
         else:
-            return self.edge_scaling[node_index] > 1e-2
+            mask = self.edge_scaling[node_index] > 1e-2
+        if node_type is not None:
+            mask &= self.node_type_mat[node_index] == node_type.value
+        return mask
 
     def __sub__(self, other):
         new_nodes = [node for node in self.nodes if node not in other.nodes]
