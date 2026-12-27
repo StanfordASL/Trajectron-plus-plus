@@ -107,10 +107,8 @@ class MultimodalGenerativeCVAE(object):
             ##############################
             #   Edge Influence Encoder   #
             ##############################
-            # NOTE: The edge influence encoding happens during calls
-            # to forward or incremental_forward, so we don't create
-            # a model for it here for the max and sum variants.
-            if self.hyperparams['edge_influence_combine_method'] == 'bi-rnn':
+            method = self.hyperparams['edge_influence_combine_method']
+            if method == 'bi-rnn':
                 self.add_submodule(self.node_type + '/edge_influence_encoder',
                                    model_if_absent=nn.LSTM(input_size=self.hyperparams['enc_rnn_dim_edge'],
                                                            hidden_size=self.hyperparams['enc_rnn_dim_edge_influence'],
@@ -121,17 +119,23 @@ class MultimodalGenerativeCVAE(object):
                 # LSTM's output (which, here, is c and h from both ends).
                 self.eie_output_dims = 4 * self.hyperparams['enc_rnn_dim_edge_influence']
 
-            elif self.hyperparams['edge_influence_combine_method'] == 'attention':
+            elif method == 'attention':
                 # Chose additive attention because of https://arxiv.org/pdf/1703.03906.pdf
                 # We calculate an attention context vector using the encoded edges as the "encoder"
                 # (that we attend _over_)
                 # and the node history encoder representation as the "decoder state" (that we attend _on_).
                 self.add_submodule(self.node_type + '/edge_influence_encoder',
                                    model_if_absent=AdditiveAttention(
-                                       encoder_hidden_state_dim=self.hyperparams['enc_rnn_dim_edge_influence'],
+                                       encoder_hidden_state_dim=self.hyperparams['enc_rnn_dim_edge'],
                                        decoder_hidden_state_dim=self.hyperparams['enc_rnn_dim_history']))
 
-                self.eie_output_dims = self.hyperparams['enc_rnn_dim_edge_influence']
+                # Attention returns a weighted sum of the encoded edges.
+                self.eie_output_dims = self.hyperparams['enc_rnn_dim_edge']
+
+            elif method in ('sum', 'mean', 'max'):
+                self.eie_output_dims = self.hyperparams['enc_rnn_dim_edge']
+            else:
+                raise ValueError("Unknown edge influence combine method: " + method)
 
         ###################
         #   Map Encoder   #
@@ -613,47 +617,29 @@ class MultimodalGenerativeCVAE(object):
             return ret
 
     def encode_total_edge_influence(self, mode, encoded_edges, node_history_encoder, batch_size):
-        if self.hyperparams['edge_influence_combine_method'] == 'sum':
-            stacked_encoded_edges = torch.stack(encoded_edges, dim=0)
-            combined_edges = torch.sum(stacked_encoded_edges, dim=0)
+        if not encoded_edges:
+            return node_history_encoder.new_zeros((batch_size, self.eie_output_dims))
 
-        elif self.hyperparams['edge_influence_combine_method'] == 'mean':
-            stacked_encoded_edges = torch.stack(encoded_edges, dim=0)
-            combined_edges = torch.mean(stacked_encoded_edges, dim=0)
+        method = self.hyperparams['edge_influence_combine_method']
+        # [batch_size, number of edge types, enc_rnn_dim_edge]
+        encoded_edges = torch.stack(encoded_edges, dim=1)
+        if method == 'sum':
+            return encoded_edges.sum(dim=1)
+        elif method == 'mean':
+            return encoded_edges.mean(dim=1)
+        elif method == 'max':
+            return encoded_edges.max(dim=1)[0]
 
-        elif self.hyperparams['edge_influence_combine_method'] == 'max':
-            stacked_encoded_edges = torch.stack(encoded_edges, dim=0)
-            combined_edges = torch.max(stacked_encoded_edges, dim=0)
+        encoder = self.node_modules[self.node_type + '/edge_influence_encoder']
+        if method == 'bi-rnn':
+            _, state = encoder(encoded_edges)
+            combined_edges = unpack_RNN_state(state)
+        elif method == 'attention':
+            combined_edges, _ = encoder(encoded_edges, node_history_encoder)
 
-        elif self.hyperparams['edge_influence_combine_method'] == 'bi-rnn':
-            if len(encoded_edges) == 0:
-                combined_edges = torch.zeros((batch_size, self.eie_output_dims), device=self.device)
-
-            else:
-                # axis=1 because then we get size [batch_size, max_time, depth]
-                encoded_edges = torch.stack(encoded_edges, dim=1)
-
-                _, state = self.node_modules[self.node_type + '/edge_influence_encoder'](encoded_edges)
-                combined_edges = unpack_RNN_state(state)
-                combined_edges = F.dropout(combined_edges,
-                                           p=1. - self.hyperparams['rnn_kwargs']['dropout_keep_prob'],
-                                           training=(mode == ModeKeys.TRAIN))
-
-        elif self.hyperparams['edge_influence_combine_method'] == 'attention':
-            # Used in Social Attention (https://arxiv.org/abs/1710.04689)
-            if len(encoded_edges) == 0:
-                combined_edges = torch.zeros((batch_size, self.eie_output_dims), device=self.device)
-
-            else:
-                # axis=1 because then we get size [batch_size, max_time, depth]
-                encoded_edges = torch.stack(encoded_edges, dim=1)
-                combined_edges, _ = self.node_modules[self.node_type + '/edge_influence_encoder'](encoded_edges,
-                                                                                                  node_history_encoder)
-                combined_edges = F.dropout(combined_edges,
-                                           p=1. - self.hyperparams['rnn_kwargs']['dropout_keep_prob'],
-                                           training=(mode == ModeKeys.TRAIN))
-
-        return combined_edges
+        return F.dropout(combined_edges,
+                         p=1. - self.hyperparams['rnn_kwargs']['dropout_keep_prob'],
+                         training=(mode == ModeKeys.TRAIN))
 
     def encode_node_future(self, mode, node_present, node_future) -> torch.Tensor:
         """
