@@ -126,7 +126,7 @@ def get_node_timestep_data(env, scene, t, node, state, pred_state,
 
             if hyperparams['dynamic_edges'] == 'yes':
                 # We get the edge masks for the current node at the current timestep
-                edge_masks = torch.tensor(scene_graph.get_edge_scaling(node), dtype=torch.float)
+                edge_masks = torch.tensor(scene_graph.get_edge_scaling(node, edge_type[1]), dtype=torch.float)
                 neighbors_edge_value[edge_type] = edge_masks
 
             for connected_node in connected_nodes:

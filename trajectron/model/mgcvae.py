@@ -530,6 +530,29 @@ class MultimodalGenerativeCVAE(object):
 
         return outputs[torch.arange(first_history_indices.shape[0]), last_index_per_sequence]
 
+    def combine_neighbors(self, edge_states, edge_masks):
+        """Pool one edge type for each batch element, including empty neighborhoods."""
+        method = self.hyperparams['edge_state_combine_method']
+
+        def pool(values):
+            if method == 'sum':
+                return values.sum(dim=0)
+            if method == 'mean':
+                return values.mean(dim=0)
+            if method == 'max':
+                return values.max(dim=0)[0]
+            raise ValueError("Unknown edge state combine method: " + method)
+
+        states = torch.stack([pool(values) for values in edge_states])
+        if self.hyperparams['dynamic_edges'] != 'yes':
+            return states, None
+
+        # The state encoder uses a zero placeholder for an absent neighbor type.
+        # Its empty mask must also contribute zero for mean and max pooling.
+        masks = [mask.to(self.device) for mask in edge_masks]
+        scales = [pool(mask) if mask.numel() else mask.new_zeros(()) for mask in masks]
+        return states, torch.stack(scales).clamp(max=1.).unsqueeze(-1)
+
     def encode_edge(self,
                     mode,
                     node_history,
@@ -551,47 +574,8 @@ class MultimodalGenerativeCVAE(object):
             else:
                 edge_states_list.append(torch.stack(neighbor_states, dim=0).to(self.device))
 
-        if self.hyperparams['edge_state_combine_method'] == 'sum':
-            # Used in Structural-RNN to combine edges as well.
-            op_applied_edge_states_list = list()
-            for neighbors_state in edge_states_list:
-                op_applied_edge_states_list.append(torch.sum(neighbors_state, dim=0))
-            combined_neighbors = torch.stack(op_applied_edge_states_list, dim=0)
-            if self.hyperparams['dynamic_edges'] == 'yes':
-                # Should now be (bs, time, 1)
-                op_applied_edge_mask_list = list()
-                for edge_value in neighbors_edge_value:
-                    op_applied_edge_mask_list.append(torch.clamp(torch.sum(edge_value.to(self.device),
-                                                                           dim=0, keepdim=True), max=1.))
-                combined_edge_masks = torch.stack(op_applied_edge_mask_list, dim=0)
-
-        elif self.hyperparams['edge_state_combine_method'] == 'max':
-            # Used in NLP, e.g. max over word embeddings in a sentence.
-            op_applied_edge_states_list = list()
-            for neighbors_state in edge_states_list:
-                op_applied_edge_states_list.append(torch.max(neighbors_state, dim=0))
-            combined_neighbors = torch.stack(op_applied_edge_states_list, dim=0)
-            if self.hyperparams['dynamic_edges'] == 'yes':
-                # Should now be (bs, time, 1)
-                op_applied_edge_mask_list = list()
-                for edge_value in neighbors_edge_value:
-                    op_applied_edge_mask_list.append(torch.clamp(torch.max(edge_value.to(self.device),
-                                                                           dim=0, keepdim=True), max=1.))
-                combined_edge_masks = torch.stack(op_applied_edge_mask_list, dim=0)
-
-        elif self.hyperparams['edge_state_combine_method'] == 'mean':
-            # Used in NLP, e.g. mean over word embeddings in a sentence.
-            op_applied_edge_states_list = list()
-            for neighbors_state in edge_states_list:
-                op_applied_edge_states_list.append(torch.mean(neighbors_state, dim=0))
-            combined_neighbors = torch.stack(op_applied_edge_states_list, dim=0)
-            if self.hyperparams['dynamic_edges'] == 'yes':
-                # Should now be (bs, time, 1)
-                op_applied_edge_mask_list = list()
-                for edge_value in neighbors_edge_value:
-                    op_applied_edge_mask_list.append(torch.clamp(torch.mean(edge_value.to(self.device),
-                                                                            dim=0, keepdim=True), max=1.))
-                combined_edge_masks = torch.stack(op_applied_edge_mask_list, dim=0)
+        combined_neighbors, combined_edge_masks = self.combine_neighbors(
+            edge_states_list, neighbors_edge_value)
 
         joint_history = torch.cat([combined_neighbors, node_history_st], dim=-1)
 
